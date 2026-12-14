@@ -15,6 +15,8 @@ A small service run the way I would run it in production on Kubernetes: a harden
 | **CI/CD** (`.github/workflows/ci.yml`) | unit tests → `helm lint --strict` + kubeconform schema validation + `promtool check rules` → image build + **Trivy scan (fails on fixable HIGH/CRITICAL, SARIF to GitHub Security)** → **e2e on a kind cluster** (`helm install --atomic`, smoke tests, Secret check, zero-downtime rolling upgrade test) → push to GHCR with the short-lived `GITHUB_TOKEN` (no stored registry password). Least-privilege `permissions:` per job, weekly scheduled rebuild for new base-image fixes. |
 | **Monitoring** (`monitoring/`) | Prometheus (pod discovery, read-only RBAC), kube-state-metrics, Alertmanager (critical alerts page immediately, warnings grouped), a webhook sink that logs delivered alerts; Telegram receiver prepared (bot token from a Secret file). |
 
+> **CI status:** GitHub Actions runs are currently blocked on this account by a billing hold, so no green badge yet. Every stage was run locally against the same files instead: unit tests, `helm lint --strict`, kubeconform, `promtool`, `actionlint` (0 findings), the Trivy gate, and the install/upgrade/rollback scenarios on a real k3s cluster (results below).
+
 ## Alerts
 
 | Alert | Severity | Fires when | Verified in the lab |
