@@ -1,0 +1,185 @@
+# Lightweight monitoring stack for the lab: Prometheus (pod discovery via annotations) + Alertmanager.
+# In production I would use kube-prometheus-stack; this keeps every moving part visible.
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: prometheus, namespace: monitoring }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: prometheus-discovery }
+rules:   # read-only, only what service discovery needs
+  - apiGroups: [""]
+    resources: [pods, services, endpoints, nodes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: prometheus-discovery }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: prometheus-discovery }
+subjects: [{ kind: ServiceAccount, name: prometheus, namespace: monitoring }]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: prometheus-config, namespace: monitoring }
+data:
+  prometheus.yml: |
+    global: { scrape_interval: 15s, evaluation_interval: 15s }
+    rule_files: [/etc/prometheus/rules/*.yaml]
+    alerting:
+      alertmanagers:
+        - static_configs: [{ targets: ["alertmanager.monitoring.svc:9093"] }]
+    scrape_configs:
+      - job_name: kubernetes-pods
+        kubernetes_sd_configs: [{ role: pod }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape], action: keep, regex: "true" }
+          - { source_labels: [__meta_kubernetes_pod_label_app], action: drop, regex: kube-state-metrics }
+          - { source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path], action: replace, target_label: __metrics_path__, regex: (.+) }
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - { action: labelmap, regex: __meta_kubernetes_pod_label_(.+) }
+          - { source_labels: [__meta_kubernetes_namespace], target_label: namespace }
+          - { source_labels: [__meta_kubernetes_pod_name], target_label: pod }
+      # kube-state-metrics reports on OTHER objects, so its own namespace/pod labels must win (honor_labels).
+      # Lab finding: in the generic job above they were overwritten (renamed to exported_namespace/exported_pod)
+      # and every namespace="k8slab" rule silently matched nothing.
+      - job_name: kube-state-metrics
+        honor_labels: true
+        kubernetes_sd_configs: [{ role: pod, namespaces: { names: [monitoring] } }]
+        relabel_configs:
+          - { source_labels: [__meta_kubernetes_pod_label_app], action: keep, regex: kube-state-metrics }
+          - { source_labels: [__meta_kubernetes_pod_container_port_number], action: keep, regex: "8080" }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: prometheus, namespace: monitoring }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: prometheus } }
+  template:
+    metadata: { labels: { app: prometheus } }
+    spec:
+      serviceAccountName: prometheus
+      securityContext: { runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534 }
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.1.0
+          args: [--config.file=/etc/prometheus/prometheus.yml, --storage.tsdb.path=/prometheus, --storage.tsdb.retention.time=2d, --web.enable-lifecycle]
+          ports: [{ containerPort: 9090 }]
+          readinessProbe: { httpGet: { path: /-/ready, port: 9090 } }
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 512Mi } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/prometheus/prometheus.yml, subPath: prometheus.yml }
+            - { name: rules, mountPath: /etc/prometheus/rules }
+            - { name: data, mountPath: /prometheus }
+      volumes:
+        - { name: config, configMap: { name: prometheus-config } }
+        - { name: rules, configMap: { name: k8slab-rules } }   # copied from the chart's rules ConfigMap by deploy.sh
+        - { name: data, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: prometheus, namespace: monitoring }
+spec: { selector: { app: prometheus }, ports: [{ port: 9090 }] }
+---
+# Alertmanager. Critical alerts page immediately; warnings are grouped. The lab receiver is a webhook
+# logger so delivery can be verified; the Telegram receiver below reads its bot token from a Secret file.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: alertmanager-config, namespace: monitoring }
+data:
+  alertmanager.yml: |
+    route:
+      receiver: oncall-webhook
+      group_by: [alertname, namespace]
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+      routes:
+        - matchers: [severity="critical"]
+          receiver: oncall-webhook
+          group_wait: 0s
+          repeat_interval: 15m
+    receivers:
+      - name: oncall-webhook
+        webhook_configs:
+          - url: http://alert-sink.monitoring.svc:8080/
+            send_resolved: true
+      # - name: oncall-telegram
+      #   telegram_configs:
+      #     - bot_token_file: /etc/alertmanager/secrets/telegram-bot-token   # from a Kubernetes Secret, never in git
+      #       chat_id: 123456789
+      #       send_resolved: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: alertmanager, namespace: monitoring }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: alertmanager } }
+  template:
+    metadata: { labels: { app: alertmanager } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 65534 }
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.28.0
+          args: [--config.file=/etc/alertmanager/alertmanager.yml, --storage.path=/alertmanager]
+          ports: [{ containerPort: 9093 }]
+          resources: { requests: { cpu: 20m, memory: 32Mi }, limits: { memory: 128Mi } }
+          volumeMounts:
+            - { name: config, mountPath: /etc/alertmanager/alertmanager.yml, subPath: alertmanager.yml }
+            - { name: data, mountPath: /alertmanager }
+      volumes:
+        - { name: config, configMap: { name: alertmanager-config } }
+        - { name: data, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: alertmanager, namespace: monitoring }
+spec: { selector: { app: alertmanager }, ports: [{ port: 9093 }] }
+---
+# Alert sink: logs every notification Alertmanager sends (stand-in for Telegram/Slack/PagerDuty).
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: alert-sink, namespace: monitoring }
+data:
+  sink.py: |
+    import json, sys
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            for a in body.get("alerts", []):
+                print(json.dumps({"status": a["status"], "alert": a["labels"].get("alertname"),
+                                  "severity": a["labels"].get("severity"), "summary": a["annotations"].get("summary")}), flush=True)
+            self.send_response(200); self.end_headers()
+        def log_message(self, *a): pass
+    HTTPServer(("0.0.0.0", 8080), H).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: alert-sink, namespace: monitoring }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: alert-sink } }
+  template:
+    metadata: { labels: { app: alert-sink } }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+      containers:
+        - name: sink
+          image: python:3.13-slim
+          command: [python, -u, /sink/sink.py]
+          ports: [{ containerPort: 8080 }]
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts: [{ name: sink, mountPath: /sink }]
+      volumes: [{ name: sink, configMap: { name: alert-sink } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: alert-sink, namespace: monitoring }
+spec: { selector: { app: alert-sink }, ports: [{ port: 8080 }] }

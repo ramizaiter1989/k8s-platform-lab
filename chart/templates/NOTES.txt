@@ -1,0 +1,3 @@
+k8slab {{ .Chart.AppVersion }} installed as {{ include "k8slab.fullname" . }}.
+Test: kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "k8slab.fullname" . }} 8080:{{ .Values.service.port }}
+      curl localhost:8080/healthz

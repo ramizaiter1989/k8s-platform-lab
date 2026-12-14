@@ -1,0 +1,150 @@
+name: ci
+
+on:
+  push: { branches: [main] }
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"   # weekly rebuild + rescan picks up new base-image security fixes
+
+# Least privilege by default; jobs ask for more only where needed.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - name: Unit tests
+        working-directory: app
+        run: python -m unittest -v test_server
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.4 }
+      - name: helm lint
+        run: helm lint chart --strict
+      - name: Validate rendered manifests against the Kubernetes schema
+        run: |
+          helm template ci chart --set image.tag=ci > rendered.yaml
+          docker run --rm -v "$PWD:/w" ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -kubernetes-version 1.31.0 /w/rendered.yaml
+      - name: Validate monitoring manifests
+        run: docker run --rm -v "$PWD:/w" ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary -kubernetes-version 1.31.0 /w/monitoring/
+      - name: Check Prometheus rules
+        run: |
+          helm template ci chart -s templates/prometheus-rules.yaml | yq '.data["k8slab.rules.yaml"]' > rules.yaml
+          docker run --rm -v "$PWD:/w" --entrypoint promtool prom/prometheus:v3.1.0 check rules /w/rules.yaml
+
+  build-scan:
+    needs: [test, lint]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write   # upload Trivy SARIF to the Security tab
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t "$IMAGE:${{ github.sha }}" --build-arg APP_VERSION=${{ github.sha }} app
+      - name: Trivy scan (fail on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+      - name: Trivy SARIF report
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          format: sarif
+          output: trivy.sarif
+          exit-code: "0"
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with: { sarif_file: trivy.sarif }
+      - name: Save image for the e2e job
+        run: docker save "$IMAGE:${{ github.sha }}" -o image.tar
+      - uses: actions/upload-artifact@v4
+        with: { name: image, path: image.tar, retention-days: 1 }
+
+  e2e:
+    needs: build-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: image }
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.4 }
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with: { cluster_name: ci, node_image: "kindest/node:v1.31.4" }
+      - name: Load image into kind
+        run: |
+          docker load -i image.tar
+          kind load docker-image "$IMAGE:${{ github.sha }}" --name ci
+      - name: Create the API Secret (generated per run, masked, never written to the repo)
+        run: |
+          TOKEN=$(openssl rand -base64 24)
+          echo "::add-mask::$TOKEN"
+          kubectl create namespace k8slab
+          kubectl -n k8slab create secret generic k8slab-api --from-literal=api-token="$TOKEN"
+          echo "TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      - name: "Helm install (atomic: rolls back automatically if pods do not become ready)"
+        run: |
+          helm install k8slab chart -n k8slab --set image.tag=${{ github.sha }} \
+            --set image.pullPolicy=Never --atomic --wait --timeout 3m
+      - name: Smoke test
+        run: |
+          kubectl -n k8slab get pods -o wide
+          kubectl -n k8slab port-forward svc/k8slab-k8slab 8080:80 & sleep 3
+          curl -fsS localhost:8080/healthz
+          curl -fsS localhost:8080/readyz
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/secure)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" localhost:8080/api/secure)" = 200
+          curl -fsS localhost:8080/metrics | grep -q http_requests_total
+      - name: Rolling upgrade keeps the service available
+        run: |
+          kubectl -n k8slab port-forward svc/k8slab-k8slab 8081:80 & sleep 3
+          ( for _ in $(seq 1 60); do curl -s -o /dev/null -w '%{http_code}\n' localhost:8081/healthz; sleep 0.5; done ) > codes.txt &
+          helm upgrade k8slab chart -n k8slab --set image.tag=${{ github.sha }} --set image.pullPolicy=Never \
+            --set message="rolled" --atomic --wait --timeout 3m
+          wait
+          sort codes.txt | uniq -c
+          ! grep -v '^200$' codes.txt
+      - name: Debug info on failure
+        if: failure()
+        run: |
+          kubectl -n k8slab get all,events
+          kubectl -n k8slab describe pods
+          kubectl -n k8slab logs -l app.kubernetes.io/name=k8slab --tail=50
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: e2e
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # GHCR push with the short-lived GITHUB_TOKEN, no stored registry password
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: image }
+      - name: Push to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker load -i image.tar
+          docker push "$IMAGE:${{ github.sha }}"

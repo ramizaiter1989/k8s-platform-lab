@@ -1,0 +1,28 @@
+{{- if .Values.networkPolicy.enabled }}
+# Default deny: only same-namespace pods and the listed namespaces may reach the app; no egress except DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "k8slab.fullname" . }}
+  labels: {{- include "k8slab.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "k8slab.selector" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {}
+        {{- range .Values.networkPolicy.allowFromNamespaces }}
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ . }} }
+        {{- end }}
+      ports:
+        - { port: 8080, protocol: TCP }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+{{- end }}

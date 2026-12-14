@@ -1,0 +1,72 @@
+{{- if .Values.prometheusRule.enabled }}
+# Alert rules as a ConfigMap (label prometheus-rules=true) so a plain Prometheus can load them;
+# with the Prometheus Operator the same groups go into a PrometheusRule resource.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "k8slab.fullname" . }}-rules
+  labels:
+    {{- include "k8slab.labels" . | nindent 4 }}
+    prometheus-rules: "true"
+data:
+  k8slab.rules.yaml: |
+    groups:
+      - name: k8slab
+        rules:
+          - alert: K8sLabTargetDown
+            expr: up{app_kubernetes_io_name="k8slab"} == 0
+            for: 1m
+            labels: { severity: critical }
+            annotations:
+              summary: "k8slab pod {{`{{ $labels.pod }}`}} is not scrapeable"
+              runbook: "docs/RUNBOOK.md#targetdown"
+          - alert: K8sLabNoReadyPods
+            expr: absent(up{app_kubernetes_io_name="k8slab"} == 1)
+            for: 1m
+            labels: { severity: critical }
+            annotations:
+              summary: "No healthy k8slab pod is being scraped"
+              runbook: "docs/RUNBOOK.md#noreadypods"
+          - alert: K8sLabHighErrorRate
+            expr: |
+              sum(rate(http_requests_total{app_kubernetes_io_name="k8slab",code=~"5.."}[2m]))
+                / clamp_min(sum(rate(http_requests_total{app_kubernetes_io_name="k8slab"}[2m])), 1e-9)
+                > {{ .Values.prometheusRule.errorRateThreshold }}
+            for: 2m
+            labels: { severity: warning }
+            annotations:
+              summary: "k8slab 5xx rate above {{ mulf .Values.prometheusRule.errorRateThreshold 100 | printf "%.0f" }}%"
+              runbook: "docs/RUNBOOK.md#higherrorrate"
+          # --- Kubernetes object state (kube-state-metrics) ---
+          - alert: K8sLabCrashLooping
+            expr: increase(kube_pod_container_status_restarts_total{namespace="{{ .Release.Namespace }}",container="app"}[10m]) >= 2
+            labels: { severity: critical }
+            annotations:
+              summary: 'Pod {{`{{ $labels.pod }}`}} restarted ~{{`{{ $value | printf "%.0f" }}`}}x in 10 min'
+              runbook: "docs/RUNBOOK.md#crashloop"
+          - alert: K8sLabOOMKilled
+            expr: |
+              kube_pod_container_status_last_terminated_reason{namespace="{{ .Release.Namespace }}",container="app",reason="OOMKilled"} == 1
+                and on (namespace, pod, container)
+              increase(kube_pod_container_status_restarts_total{namespace="{{ .Release.Namespace }}",container="app"}[10m]) > 0
+            labels: { severity: warning }
+            annotations:
+              summary: "Pod {{`{{ $labels.pod }}`}} was OOMKilled: memory limit too low or a leak"
+              runbook: "docs/RUNBOOK.md#oomkilled"
+          - alert: K8sLabRolloutStuck
+            expr: |
+              kube_deployment_status_replicas_updated{namespace="{{ .Release.Namespace }}",deployment="{{ include "k8slab.fullname" . }}"}
+                < kube_deployment_spec_replicas{namespace="{{ .Release.Namespace }}",deployment="{{ include "k8slab.fullname" . }}"}
+            for: 5m
+            labels: { severity: warning }
+            annotations:
+              summary: "Rollout of {{`{{ $labels.deployment }}`}} has not completed for 5 min"
+              runbook: "docs/RUNBOOK.md#rolloutstuck"
+          # App-level restart signal (kept as a cross-check; cannot see pods that die before serving /metrics)
+          - alert: K8sLabFrequentRestarts
+            expr: changes(process_start_time_seconds{app_kubernetes_io_name="k8slab"}[15m]) >= 2
+            labels: { severity: warning }
+            annotations:
+              summary: "k8slab pod {{`{{ $labels.pod }}`}} restarted {{`{{ $value }}`}}x in 15 min"
+              runbook: "docs/RUNBOOK.md#crashloop"
+{{- end }}

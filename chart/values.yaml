@@ -1,0 +1,40 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/ramizaiter1989/k8s-platform-lab
+  tag: ""            # defaults to .Chart.AppVersion; CI sets the commit SHA
+  pullPolicy: IfNotPresent
+
+message: "hello from k8s-platform-lab"
+
+# The API token is NEVER stored in values or git. Create the Secret out of band
+# (kubectl create secret / External Secrets / Sealed Secrets) and reference it here.
+existingSecret:
+  name: k8slab-api
+  key: api-token
+
+service:
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests: { cpu: 50m, memory: 32Mi }
+  limits:   { cpu: 250m, memory: 64Mi }
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+
+pdb:
+  minAvailable: 1
+
+networkPolicy:
+  enabled: true
+  # namespaces allowed to reach the app (Prometheus + ingress controller)
+  allowFromNamespaces: ["monitoring", "kube-system"]
+
+prometheusRule:
+  enabled: true      # rendered as a ConfigMap of Prometheus rules (works without the Operator)
+  errorRateThreshold: 0.05

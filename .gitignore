@@ -1,0 +1,6 @@
+.kube/
+*.tmp
+*.tmp.yaml
+*.tmp.txt
+__pycache__/
+err.tmp
